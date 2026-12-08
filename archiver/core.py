@@ -148,6 +148,15 @@ def rel_link(target, from_dir):
     return urllib.parse.quote(r, safe="/#")
 
 
+def parse_url(u):
+    """urlparse that never raises: course pages sometimes contain broken links such as 'http://[WATCH]: ...',
+    which newer Pythons reject with ValueError. Those are treated as plain text (an empty result)."""
+    try:
+        return urllib.parse.urlparse(u or "")
+    except ValueError:
+        return urllib.parse.urlparse("")
+
+
 def posix_rel(target, root):
     return os.path.relpath(str(target), str(root)).replace(os.sep, "/")
 

@@ -10,7 +10,7 @@ with "View archive" (or the app's "Open my archive"), which serves it from this 
 import re
 import urllib.parse
 
-from .core import esc, strip_tags
+from .core import esc, parse_url, strip_tags
 
 VIDEO_EXT = {".mp4", ".m4v", ".webm", ".mov", ".ogv"}
 AUDIO_EXT = {".mp3", ".m4a", ".wav", ".ogg", ".oga", ".aac"}
@@ -29,7 +29,7 @@ def embed_info(url):
     u = url.strip()
     if u.startswith("//"):
         u = "https:" + u
-    p = urllib.parse.urlparse(u)
+    p = parse_url(u)
     host = p.netloc.lower()
     path = p.path
     q = urllib.parse.parse_qs(p.query)

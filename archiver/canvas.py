@@ -8,7 +8,7 @@ import urllib.parse
 from pathlib import Path
 
 from .core import (ApiError, Cancelled, HttpClient, Namer, Reporter, ensure_dir, esc, exists, file_size, fmt_date,
-                   human_size, parse_date, posix_rel, rel_link, safe_name, split_ext, strip_tags, today,
+                   human_size, parse_date, parse_url, posix_rel, rel_link, safe_name, split_ext, strip_tags, today,
                    update_manifest, write_json, write_text)
 from . import media
 from .pages import CourseCtx, item_row, link_or_text, write_page
@@ -304,7 +304,7 @@ class CanvasCourse:
         u = html.unescape(raw.strip())
         if not u or u.startswith("#"):
             return None
-        p = urllib.parse.urlparse(u)
+        p = parse_url(u)
         if p.scheme and p.scheme not in ("http", "https"):
             return None
         if p.netloc and p.netloc.lower() != self.cv.host:
@@ -371,7 +371,7 @@ class CanvasCourse:
             mid = found.group(1) if found else None
         if mid:
             return self.video_block(self.media_object_record(mid, strip_tags(inner)), from_dir)
-        p = urllib.parse.urlparse(href)
+        p = parse_url(href)
         if href and not p.scheme and not p.netloc and not href.startswith(("#", "/")):
             target = Path(os.path.normpath(os.path.join(str(from_dir), urllib.parse.unquote(p.path))))
             if target.suffix.lower() in MEDIA_EXT and exists(target):
@@ -389,7 +389,7 @@ class CanvasCourse:
     def _video_iframe(self, m, from_dir):
         attrs = m.group(1)
         src, title = _attr(attrs, "src"), _attr(attrs, "title")
-        p = urllib.parse.urlparse(src)
+        p = parse_url(src)
         if p.netloc.lower() == self.cv.host or (not p.netloc and src.startswith("/")):
             att = re.search(r"/media_attachments_iframe/(\d+)", p.path)
             if att:
