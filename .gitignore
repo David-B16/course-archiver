@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.pyc
+
+# Archives and downloads never belong in the repository (they hold personal data)
+Course Archive/
+Canvas_Archive/
+_archive.json
+export_log.txt
+*.part
+
+# Local settings
+.claude/settings.local.json
+.DS_Store
+Thumbs.db
+desktop.ini
