@@ -133,7 +133,8 @@ def report(res, root):
     print("  Courses saved:    %d" % res["courses"])
     print("  Files downloaded: %d (already had %d)" % (res["downloaded"], res["already"]))
     print("  Not saved:        %d (see export_log.txt)" % res["notes"])
-    print("\nOpen this in your browser:  %s" % (root / "index.html"))
+    print("\nTo open your archive, double-click \"View archive\" in:  %s" % root)
+    print("(Opening index.html directly works too, but YouTube videos only play with View archive.)")
     return 0
 
 

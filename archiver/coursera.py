@@ -14,6 +14,7 @@ from pathlib import Path
 from .core import (ApiError, Cancelled, HttpClient, Namer, duration, ensure_dir, esc, exists, file_size, human_size,
                    load_manifest, posix_rel, rel_link, safe_name, split_ext, strip_tags, today, update_manifest,
                    write_json, write_text)
+from .media import parse_vtt, player_html, transcript_html
 from .pages import CourseCtx, item_row, link_or_text, write_page
 
 WEB = "https://www.coursera.org"
@@ -194,55 +195,6 @@ def cml_asset_ids(cml):
 
 
 # --------------------------------------------------------------------------
-# Subtitles -> interactive transcript
-# --------------------------------------------------------------------------
-
-def _ts(x):
-    secs = 0.0
-    for part in x.strip().replace(",", ".").split(":"):
-        try:
-            secs = secs * 60 + float(part)
-        except ValueError:
-            return 0.0
-    return secs
-
-
-def parse_vtt(text):
-    cues = []
-    for block in re.split(r"\n\s*\n", (text or "").replace("\r", "")):
-        lines = block.strip().split("\n")
-        for i, line in enumerate(lines):
-            if "-->" in line:
-                a, b = line.split("-->")[:2]
-                txt = strip_tags(" ".join(lines[i + 1:]))
-                if txt:
-                    cues.append((_ts(a), _ts(b.split()[0] if b.split() else "0"), txt))
-                break
-    return cues
-
-
-def transcript_html(cues):
-    paras, cur = [], []
-    for s, e, t in cues:
-        cur.append('<span data-s="%.2f" data-e="%.2f">%s</span>' % (s, e, esc(t)))
-        if len(cur) >= 6 and t.rstrip().endswith((".", "?", "!")):
-            paras.append(" ".join(cur))
-            cur = []
-    if cur:
-        paras.append(" ".join(cur))
-    return '<div class="transcript" id="tr">%s</div>' % "".join("<p>%s</p>" % p for p in paras)
-
-
-PLAYER_JS = """<script>(function(){var v=document.getElementById('v'),c=document.getElementById('cap'),
-t=document.getElementById('tr');if(!v||!t)return;var s=[].slice.call(t.querySelectorAll('span')),cur=null;
-t.addEventListener('click',function(e){var x=e.target.closest('span');if(x){v.currentTime=+x.dataset.s;v.play();}});
-v.addEventListener('timeupdate',function(){var ti=v.currentTime,f=null;for(var i=0;i<s.length;i++){
-if(+s[i].dataset.s<=ti&&ti<+s[i].dataset.e){f=s[i];break;}}if(f===cur)return;if(cur)cur.classList.remove('now');
-cur=f;c.textContent=f?f.textContent:'';if(f){f.classList.add('now');var r=t.getBoundingClientRect(),
-q=f.getBoundingClientRect();if(q.top<r.top||q.bottom>r.bottom)t.scrollTop+=q.top-r.top-40;}});})();</script>"""
-
-
-# --------------------------------------------------------------------------
 # Exporter
 # --------------------------------------------------------------------------
 
@@ -393,8 +345,7 @@ class CourseraCourse:
                     break
 
         if video:
-            parts.append('<div class="player"><video id="v" controls preload="metadata" src="%s"></video>'
-                         '<div class="cap" id="cap"></div></div>' % rel_link(video, here))
+            parts.append(player_html(rel_link(video, here), cues))
         else:
             parts.append('<div class="box">🎬 The video was not downloaded%s. '
                          '<a href="%s">Watch it on Coursera</a> while you still have access.</div>'
@@ -427,12 +378,8 @@ class CourseraCourse:
                                  else '<a href="%s">%s</a> <span class="tag">online</span>' % (esc(d["url"]), esc(name)))
         if downloads:
             parts.append("<h2>Slides &amp; downloads</h2><ul>%s</ul>" % "".join("<li>📎 %s</li>" % d for d in downloads))
-        if cues:
-            parts.append("<h2>Transcript</h2>%s%s" % (
-                '<p class="meta">Click any sentence to jump to that moment in the video.</p>' if video else "",
-                transcript_html(cues)))
-            if video:
-                parts.append(PLAYER_JS)
+        if cues and not video:  # with a video, the transcript sits under the player
+            parts.append("<h2>Transcript</h2>%s" % transcript_html(cues))
         return "".join(parts), {"video": bool(video), "transcript": bool(cues)}
 
     def supplement(self, cid, item, path, media, mi):

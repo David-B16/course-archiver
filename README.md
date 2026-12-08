@@ -39,7 +39,7 @@ later.
 
 **What gets saved:** syllabus, front page, all pages and modules, assignment instructions, **your submissions,
 grades, rubric scores and instructor feedback**, discussions (full threads), announcements, course files, quiz
-descriptions, your personal Canvas files and your Canvas Inbox.
+descriptions, videos (see [Videos](#videos)), your personal Canvas files and your Canvas Inbox.
 
 1. **Canvas address:** copy it from your browser's address bar, for example `https://xxxx.instructure.com`.
 2. **Access token:** click **How do I get one?** in the app, or:
@@ -119,11 +119,31 @@ The tab also keeps the reading list and your own notes:
 
 ---
 
+## Videos
+
+Every course has a **Videos** page that lists each video found in it, and every video also plays right where it
+appears in the course:
+
+- **Videos uploaded to Canvas** (recordings, media comments, video files) and **Coursera lectures** are downloaded
+  and play offline in the built-in player, with captions and a clickable transcript when the course has them.
+  Canvas videos are saved at up to 720p.
+- **YouTube, Vimeo, Loom, Google Drive** and similar videos stay on their sites, so they need the internet. They
+  become a card with the title and a saved thumbnail, and play inside the page when clicked. Each card also links
+  to the original.
+
+**YouTube only plays inside the archive when it is opened with *View archive*:** double-click
+**View archive (Windows).bat** (or **View archive (Mac).command**) in the archive folder, or click **Open my
+archive** in the app. This serves the archive from your own computer only; keep its window open while you browse.
+Opening `index.html` directly also works, except that YouTube videos then show a link instead of playing.
+
+---
+
 ## What's in the archive folder
 
 ```
 Course Archive/
-  index.html          ← open this: all your courses
+  View archive (Windows).bat / View archive (Mac).command  ← open your archive (videos play best this way)
+  index.html          the start page: all your courses
   timeline.html       every deadline, with scores
   search.html         search everything
   log.html            parts that couldn't be saved (usually hidden by the instructor)

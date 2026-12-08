@@ -9,10 +9,18 @@ from pathlib import Path
 
 from .core import (ApiError, Cancelled, HttpClient, Namer, Reporter, ensure_dir, esc, exists, file_size, fmt_date,
                    human_size, parse_date, posix_rel, rel_link, safe_name, split_ext, strip_tags, today,
-                   update_manifest, write_json)
+                   update_manifest, write_json, write_text)
+from . import media
 from .pages import CourseCtx, item_row, link_or_text, write_page
 
 ATTR_RE = re.compile(r"""(\b(?:href|src)\s*=\s*)(["'])(.*?)\2""", re.I | re.S)
+IFRAME_RE = re.compile(r"<iframe\b([^>]*?)(?:/>|>.*?</iframe>)", re.I | re.S)
+ANCHOR_RE = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.I | re.S)
+MEDIA_ID_RE = re.compile(r"\b(m-[0-9A-Za-z_]{6,})")
+VIDEO_HINT = re.compile(r"youtu\.?be|vimeo\.com|loom\.com/(?:share|embed)|drive\.google\.com/file|media_comment|"
+                        r"media_objects|media_attachments_iframe|<video|<audio|"
+                        + "|".join(re.escape(h) for h in media.GENERIC_HOSTS), re.I)
+MEDIA_EXT = media.VIDEO_EXT | media.AUDIO_EXT
 ICONS = {"Page": "📄", "Assignment": "📝", "Discussion": "💬", "File": "📎", "Quiz": "✅", "ExternalUrl": "🔗",
          "ExternalTool": "🧩", "SubHeader": ""}
 
@@ -25,6 +33,11 @@ def normalize_url(u):
         u = "https://" + u
     p = urllib.parse.urlparse(u)
     return "%s://%s" % (p.scheme, p.netloc)
+
+
+def _attr(attrs, name):
+    m = re.search(r"""\b%s\s*=\s*(["'])(.*?)\1""" % re.escape(name), attrs or "", re.I | re.S)
+    return html.unescape(m.group(2)).strip() if m else ""
 
 
 def is_perusall(*texts):
@@ -165,6 +178,10 @@ class CanvasCourse:
         self.pager = {}         # Path -> (prev, next)
         self.module_of = {}     # Path -> module name
         self.front_page = None
+        self.page_data = {}     # page slug -> page JSON (with body)
+        self.videos = {}        # key -> video record, in the order they were found
+        self._pending = []      # videos found while building the page being written
+        self._media_objects = None
 
     # ---- utilities -------------------------------------------------------
     def namer(self, folder):
@@ -192,6 +209,11 @@ class CanvasCourse:
         return default
 
     def page(self, path, title, body, kind, active=None, **kw):
+        for key in self._pending:
+            where = self.videos[key]["where"]
+            if (title, path) not in where:
+                where.append((title, path))
+        self._pending = []
         write_page(self.root, path, title, body, ctx=self.ctx, kind=kind, active=active,
                    pager=self.pager.get(path), **kw)
 
@@ -276,7 +298,7 @@ class CanvasCourse:
             new = self.rewrite_url(raw, from_dir)
             return m.group(0) if new is None else "%s%s%s%s" % (prefix, quote, esc(new), quote)
 
-        return ATTR_RE.sub(fix, body)
+        return self.videoize(ATTR_RE.sub(fix, body), from_dir)
 
     def rewrite_url(self, raw, from_dir):
         u = html.unescape(raw.strip())
@@ -330,6 +352,240 @@ class CanvasCourse:
                 out.append('<li>📎 %s <span class="tag">not downloaded</span></li>' % esc(name))
         return '<ul style="list-style:none;padding-left:0">' + "".join(out) + "</ul>" if out else ""
 
+    # ---- videos -------------------------------------------------------------
+    # Every video found in the course is recorded in self.videos and shown where it was (as a player or a
+    # click-to-play card) and again on the course's Videos page. Only videos the course content points to are
+    # downloaded; YouTube/Vimeo/... stay online and are shown as cards with a saved thumbnail.
+    def videoize(self, body, from_dir):
+        if not body or not (VIDEO_HINT.search(body) or "<a" in body):
+            return body
+        body = ANCHOR_RE.sub(lambda m: self._video_anchor(m, from_dir), body)
+        return IFRAME_RE.sub(lambda m: self._video_iframe(m, from_dir), body)
+
+    def _video_anchor(self, m, from_dir):
+        attrs, inner = m.group(1), m.group(2)
+        href, cls, ident = _attr(attrs, "href"), _attr(attrs, "class"), _attr(attrs, "id")
+        mid = None
+        if "instructure_inline_media_comment" in cls or "media_comment_" in ident or "/media_objects/" in href:
+            found = MEDIA_ID_RE.search(ident) or MEDIA_ID_RE.search(href)
+            mid = found.group(1) if found else None
+        if mid:
+            return self.video_block(self.media_object_record(mid, strip_tags(inner)), from_dir)
+        p = urllib.parse.urlparse(href)
+        if href and not p.scheme and not p.netloc and not href.startswith(("#", "/")):
+            target = Path(os.path.normpath(os.path.join(str(from_dir), urllib.parse.unquote(p.path))))
+            if target.suffix.lower() in MEDIA_EXT and exists(target):
+                rec = self.local_record(target, strip_tags(inner) or target.stem)
+                return m.group(0) + self.video_block(rec, from_dir)
+            return m.group(0)
+        info = media.embed_info(href)
+        if info:
+            rec = self.embed_record(info, strip_tags(inner))
+            self._pending.append(rec["key"])
+            return m.group(0) + ' <a class="tag ok" href="%s#%s">▶ play</a>' % (
+                rel_link(self.dir / "videos.html", from_dir), esc(rec["key"]))
+        return m.group(0)
+
+    def _video_iframe(self, m, from_dir):
+        attrs = m.group(1)
+        src, title = _attr(attrs, "src"), _attr(attrs, "title")
+        p = urllib.parse.urlparse(src)
+        if p.netloc.lower() == self.cv.host or (not p.netloc and src.startswith("/")):
+            att = re.search(r"/media_attachments_iframe/(\d+)", p.path)
+            if att:
+                return self.video_block(self.canvas_file_record(int(att.group(1)), title), from_dir)
+            found = MEDIA_ID_RE.search(_attr(attrs, "data-media-id")) or MEDIA_ID_RE.search(src)
+            if "media_objects_iframe" in p.path and found:
+                return self.video_block(self.media_object_record(found.group(1), title), from_dir)
+            return m.group(0)
+        info = media.embed_info(src) or media.generic_embed(src)
+        if not info:
+            return m.group(0)
+        return self.video_block(self.embed_record(info, title), from_dir)
+
+    def video_block(self, rec, from_dir, anchor=False):
+        """The HTML for one video, as shown inside a page."""
+        if not anchor:
+            self._pending.append(rec["key"])
+        if rec["kind"] == "embed":
+            thumb = rel_link(rec["thumb"], from_dir) if rec.get("thumb") else None
+            return media.card_html(rec["info"], rec["title"], thumb)
+        if rec["kind"] == "file":
+            cues = rec.get("cues")
+            if cues is None:
+                cues = rec["cues"] = self.sidecar_cues(rec["local"])
+            return media.player_html(rel_link(rec["local"], from_dir), cues, rec["media"])
+        why = rec.get("why") or "it could not be downloaded"
+        link = (' <a href="%s" target="_blank" rel="noopener">Open on Canvas ↗</a>' % esc(rec["online"])) \
+            if rec.get("online") else ""
+        return '<div class="box">🎬 <b>%s</b> — this Canvas video was not saved (%s).%s</div>' % (
+            esc(rec["title"]), esc(why), link)
+
+    def embed_record(self, info, title=""):
+        key = info["key"]
+        rec = self.videos.get(key)
+        if rec:
+            return rec
+        meta = {}
+        url = media.oembed_url(info)
+        if url:
+            try:
+                meta = self.cv.get_json(url) or {}
+            except (Cancelled, KeyboardInterrupt):
+                raise
+            except Exception:  # private, removed, or no internet: the card still works without it
+                meta = {}
+        name = media.PROVIDER_NAMES.get(info["provider"], "Video")
+        if re.search(r"(?i)^(\w+ )?(embedded )?video( player)?$", (title or "").strip()):
+            title = ""  # "YouTube video player" and the like say nothing
+        rec = {"key": key, "kind": "embed", "info": info, "where": [], "thumb": None,
+               "title": meta.get("title") or (title or "").strip() or "%s video" % name,
+               "author": meta.get("author_name") or ""}
+        thumb = meta.get("thumbnail_url") or info.get("thumb")
+        if thumb and not self.job.skip_files:
+            dest = self.dir / "media" / ("%s.jpg" % safe_name(key, 80))
+            try:
+                if (exists(dest) and file_size(dest) > 0) or self.cv.download(thumb, dest):
+                    rec["thumb"] = dest
+            except (Cancelled, KeyboardInterrupt):
+                raise
+            except Exception:
+                pass
+        self.videos[key] = rec
+        return rec
+
+    def local_record(self, path, title):
+        key = "file-" + re.sub(r"[^\w-]+", "-", posix_rel(path, self.dir)).strip("-")[-80:]
+        if key not in self.videos:
+            self.videos[key] = {"key": key, "kind": "file", "local": path, "title": title or path.stem, "where": [],
+                                "media": "audio" if path.suffix.lower() in media.AUDIO_EXT else "video"}
+        return self.videos[key]
+
+    def missing_record(self, key, title, why, online=None):
+        if key not in self.videos:
+            if not self.job.skip_files:
+                self.note("video '%s' not saved (%s)" % (title or "Canvas video", why))
+            self.videos[key] = {"key": key, "kind": "missing", "title": title or "Canvas video", "why": why,
+                                "online": online, "where": []}
+        return self.videos[key]
+
+    def canvas_file_record(self, fid, title=""):
+        local = self.ensure_file(fid)
+        if local and local.suffix.lower() in MEDIA_EXT:
+            rec = self.local_record(local, title or local.stem)
+            if rec.get("cues") is None:
+                rec["cues"] = self.sidecar_cues(local) or self.canvas_captions(
+                    "/media_attachments/%s/media_tracks" % fid, local)
+            return rec
+        why = "file downloads were turned off" if self.job.skip_files else "it is locked, too large or was removed"
+        return self.missing_record("canvasfile-%s" % fid, title, why,
+                                   "%s/courses/%s/files/%s" % (self.cv.base, self.cid, fid))
+
+    def media_object(self, mid):
+        if self._media_objects is None:
+            self._media_objects = {}
+            try:
+                for mo in self.cv.get_all("/courses/%s/media_objects" % self.cid):
+                    if isinstance(mo, dict) and mo.get("media_id"):
+                        self._media_objects[mo["media_id"]] = mo
+            except (Cancelled, KeyboardInterrupt):
+                raise
+            except Exception:
+                pass
+        mo = self._media_objects.get(mid)
+        if mo is None:
+            try:
+                mo = self.cv.get("/media_objects/%s" % mid)
+            except (Cancelled, KeyboardInterrupt):
+                raise
+            except Exception:
+                mo = None
+            self._media_objects[mid] = mo if isinstance(mo, dict) else {}
+        return self._media_objects[mid]
+
+    def media_object_record(self, mid, title=""):
+        key = "canvas-" + mid
+        if key in self.videos:
+            return self.videos[key]
+        mo = self.media_object(mid)
+        title = (mo.get("user_entered_title") or mo.get("title") or title or "Canvas video").strip()
+        online = "%s/media_objects/%s" % (self.cv.base, mid)
+        if self.job.skip_files:
+            return self.missing_record(key, title, "file downloads were turned off", online)
+        sources = []
+        for s in mo.get("media_sources") or []:
+            kind = ((s.get("content_type") or "") + " " + (s.get("fileExt") or "")).lower()
+            if s.get("url") and any(k in kind for k in ("video", "audio", "mp4", "mp3", "webm", "m4a")):
+                try:
+                    h = int(s.get("height") or 0)
+                except ValueError:
+                    h = 0
+                sources.append((h, "mp4" in kind, s))
+        if not sources:
+            return self.missing_record(key, title, "Canvas did not share a download link for it", online)
+        sources.sort(key=lambda x: (x[0], x[1]))  # up to 720p (smaller files), MP4 first: it plays everywhere
+        fitting = [x for x in sources if x[0] <= 720] or sources[:1]
+        src = fitting[-1][2]
+        is_audio = (mo.get("media_type") or "").startswith("audio") or "audio" in (src.get("content_type") or "")
+        ext = "." + (src.get("fileExt") or ("mp3" if is_audio else "mp4")).strip(".").lower()[:5]
+        dest = self.files_dir / "_videos" / ("%s [%s]%s" % (safe_name(title, 60), mid[2:12], ext))
+        if exists(dest) and file_size(dest) > 0:
+            self.job.skipped_existing += 1
+        else:
+            self.r.log("      downloading video %s" % title)
+            ok = False
+            try:
+                ok = self.cv.download(src["url"], dest)
+            except ApiError as e:
+                self.note("could not download video '%s' (%s)" % (title, e.status))
+            if not ok:
+                return self.missing_record(key, title, "the download failed", online)
+            self.job.downloaded += 1
+        rec = {"key": key, "kind": "file", "local": dest, "title": title, "where": [],
+               "media": "audio" if is_audio else "video"}
+        rec["cues"] = self.sidecar_cues(dest) or self.canvas_captions("/media_objects/%s/media_tracks" % mid, dest)
+        self.videos[key] = rec
+        return rec
+
+    def canvas_captions(self, api_path, video_path):
+        """Captions Canvas keeps for a video; saved next to it as .vtt. Returns cues ([] if there are none)."""
+        try:
+            tracks = self.cv.get(api_path, {"include[]": "webvtt_content"})
+        except (Cancelled, KeyboardInterrupt):
+            raise
+        except Exception:
+            return []
+        if not isinstance(tracks, list):
+            return []
+        tracks = [t for t in tracks if isinstance(t, dict) and (t.get("webvtt_content") or t.get("content"))]
+        if not tracks:
+            return []
+        tracks.sort(key=lambda t: (not str(t.get("locale") or "").startswith("en"), t.get("kind") != "subtitles"))
+        text = tracks[0].get("webvtt_content") or tracks[0].get("content")
+        cues = media.parse_vtt(text)
+        if cues:
+            write_text(video_path.with_name("%s.%s.vtt" % (video_path.stem, tracks[0].get("locale") or "captions")),
+                       text)
+        return cues
+
+    def sidecar_cues(self, path):
+        """Subtitles saved next to a video with the same name (lecture.vtt / lecture.en.srt)."""
+        try:
+            for sib in sorted(path.parent.iterdir()):
+                if sib.suffix.lower() in (".vtt", ".srt") and sib.name.lower().startswith(path.stem.lower()):
+                    cues = media.parse_vtt(sib.read_text(encoding="utf-8", errors="replace"))
+                    if cues:
+                        return cues
+        except OSError:
+            pass
+        return []
+
+    def video_count(self):
+        for p in sorted({p for p in self.file_map.values() if p and p.suffix.lower() in MEDIA_EXT}, key=str):
+            if not any(r.get("local") == p for r in self.videos.values()):
+                self.local_record(p, p.stem)["where"].append(("Files", self.dir / "files.html"))
+        return len(self.videos)
+
     # ---- collect ----------------------------------------------------------
     def collect(self):
         cid = self.cid
@@ -363,6 +619,12 @@ class CanvasCourse:
         pdir = self.dir / "pages"
         for s in slugs:
             self.page_map[s] = pdir / self.namer(pdir).get(safe_name(titles.get(s) or s), ".html")
+        for i, slug in enumerate(slugs):
+            self.r.step(0.55 + 0.05 * i / max(1, len(slugs)), "%s: pages %d/%d" % (self.title, i + 1, len(slugs)))
+            data = self.safe_call("page '%s'" % slug,
+                                  lambda s=slug: self.cv.get("/courses/%s/pages/%s" % (cid, urllib.parse.quote(s))))
+            if data:
+                self.page_data[slug] = data
 
         self.assignments = self.safe_call(
             "Assignments", lambda: self.cv.get_all("/courses/%s/assignments" % cid,
@@ -444,6 +706,19 @@ class CanvasCourse:
             nav("files", "Files", d / "files.html")
         if self.quizzes:
             nav("quizzes", "Quizzes", d / "quizzes.html")
+        if self.might_have_videos():
+            nav("videos", "Videos", d / "videos.html")
+
+    def might_have_videos(self):
+        if any(p and p.suffix.lower() in MEDIA_EXT for p in self.file_map.values()):
+            return True
+        texts = [self.c.get("syllabus_body"), (self.front_page or {}).get("body")]
+        texts += [p.get("body") for p in self.page_data.values()]
+        texts += [a.get("description") for a in self.assignments]
+        texts += [d.get("message") for d in self.discussions + self.announcements]
+        texts += [q.get("description") for q in self.quizzes]
+        texts += [it.get("external_url") for m in self.modules for it in m.get("items", [])]
+        return any(t and VIDEO_HINT.search(t) for t in texts)
 
     def module_sub(self, path, extra=""):
         mod = self.module_of.get(path)
@@ -467,8 +742,7 @@ class CanvasCourse:
         done = 0
         for i, slug in enumerate(self.page_slugs):
             self.r.step(0.6 + 0.08 * i / max(1, len(self.page_slugs)))
-            page = self.safe_call("page '%s'" % slug,
-                                  lambda s=slug: self.cv.get("/courses/%s/pages/%s" % (self.cid, urllib.parse.quote(s))))
+            page = self.page_data.get(slug)
             path = self.page_map[slug]
             if not page:
                 continue
@@ -707,6 +981,11 @@ class CanvasCourse:
                     link = rel_link(target, here) if target else None
                 elif t == "ExternalUrl":
                     link = it.get("external_url")
+                    info = media.embed_info(link)
+                    if info:
+                        rec = self.embed_record(info, it.get("title"))
+                        rec["where"].append(("Modules: " + (mod.get("name") or ""), path))
+                        tags += ' <a class="tag ok" href="videos.html#%s">▶ play</a>' % esc(rec["key"])
                 label = {"ExternalTool": "external tool", "ExternalUrl": "web link"}.get(t, (t or "").lower())
                 if is_perusall(it.get("title"), it.get("external_url"), it.get("html_url"),
                                (it.get("content_details") or {}).get("url")):
@@ -790,17 +1069,19 @@ class CanvasCourse:
         term = (self.c.get("term") or {}).get("name") or ""
         teachers = ", ".join(t.get("display_name") or "" for t in (self.c.get("teachers") or []) if t.get("display_name"))
         heading = " · ".join(esc(x) for x in (self.c.get("course_code"), term, teachers) if x)
+        front = self.rewrite(self.front_page.get("body"), here) if self.front_page else ""
         stats = []
         if text:
             stats.append("<span>Final grade <b>%s</b></span>" % esc(text))
         for label, n in (("modules", len(self.modules)), ("assignments", len(self.assignments)),
                          ("discussions", len(self.discussions)), ("pages", len(self.page_slugs)),
-                         ("files", len([p for p in self.file_map.values() if p]))):
+                         ("files", len([p for p in self.file_map.values() if p])), ("videos", self.video_count())):
             if n:
-                stats.append("<span><b>%d</b> %s</span>" % (n, label))
+                stats.append("<span><b>%d</b> %s</span>" % (n, label) if label != "videos" else
+                             '<span><a href="videos.html"><b>%d</b> videos</a></span>' % n)
         parts = ['<div class="stats">%s</div>' % "".join(stats)]
-        if self.front_page:
-            parts.append('<div class="content box">%s</div>' % self.rewrite(self.front_page.get("body"), here))
+        if front:
+            parts.append('<div class="content box">%s</div>' % front)
         if self.announcements:
             rows = "".join(item_row("📣", '<a href="announcements.html#a%s">%s</a>' % (esc(an.get("id")), esc(an.get("title"))),
                                     "", esc(fmt_date(an.get("posted_at"), False)))
@@ -823,6 +1104,44 @@ class CanvasCourse:
             parts.append("<h2>Latest assignments</h2><ul class='items'>%s</ul><p><a href='assignments.html'>All assignments ›</a></p>"
                          % "".join(rows))
         self.page(path, self.title, "".join(parts), "Course", "home", subtitle=heading)
+
+    def render_videos(self):
+        self.video_count()
+        path = self.dir / "videos.html"
+        here = self.dir
+        if not self.videos:
+            if "videos" in [n[0] for n in self.ctx.nav]:
+                self.page(path, "Videos", "<p class='meta'>No videos were found in this course.</p>", "Videos", "videos",
+                          index=False)
+            return
+        groups = (("Saved videos", "These were downloaded and play offline.", "file"),
+                  ("Online videos", "YouTube, Vimeo and similar videos stay on their sites, so they need the internet. "
+                   "Click a video to play it here.", "embed"),
+                  ("Not saved", "", "missing"))
+        parts = []
+        for heading, blurb, kind in groups:
+            recs = [r for r in self.videos.values() if r["kind"] == kind]
+            if not recs:
+                continue
+            parts.append("<h2>%s <span class='meta' style='font-weight:400'>(%d)</span></h2>" % (esc(heading), len(recs)))
+            if blurb:
+                parts.append("<p class='meta'>%s</p>" % esc(blurb))
+            for r in recs:
+                seen, where = set(), []
+                for label, target in r["where"]:
+                    if (label, target) in seen:
+                        continue
+                    seen.add((label, target))
+                    where.append(link_or_text(label, target, here))
+                meta = " · ".join(x for x in (esc(r.get("author") or ""),
+                                               ("Found in " + ", ".join(where)) if where else "") if x)
+                parts.append('<section class="vitem" id="%s"><h3>%s</h3>%s%s</section>'
+                             % (esc(r["key"]), esc(r["title"]), ("<p class='meta'>%s</p>" % meta) if meta else "",
+                                self.video_block(r, here, anchor=True)))
+        if any(r["kind"] == "embed" and r["info"]["provider"] == "youtube" for r in self.videos.values()):
+            parts.insert(0, "<p class='box'>💡 YouTube videos only play here when the archive is opened with "
+                            "<b>View archive</b> (or <b>Open my archive</b> in Course Archiver).</p>")
+        self.page(path, "Videos", "".join(parts), "Videos", "videos", subtitle="%d videos" % len(self.videos))
 
     # ---- main -------------------------------------------------------------
     def perusall_readings(self):
@@ -863,7 +1182,7 @@ class CanvasCourse:
         for fn in (self.render_syllabus, self.render_pages, self.render_assignments, self.render_discussions,
                    self.render_announcements, self.render_quizzes, self.render_modules,
                    lambda: self.render_grades(enrollment), self.render_assignment_index, self.render_files_index,
-                   lambda: self.render_home(enrollment)):
+                   lambda: self.render_home(enrollment), self.render_videos):
             self.safe_call("Page building", fn)
         self.r.step(1.0)
 
@@ -881,7 +1200,7 @@ class CanvasCourse:
             "teachers": [t.get("display_name") for t in (self.c.get("teachers") or []) if t.get("display_name")],
             "counts": {"modules": len(self.modules), "assignments": len(self.assignments),
                        "discussions": len(self.discussions), "pages": len(self.page_slugs),
-                       "files": len([p for p in self.file_map.values() if p])},
+                       "files": len([p for p in self.file_map.values() if p]), "videos": self.video_count()},
             "saved": today(), "notes": self.notes, "timeline": timeline, "perusall": self.perusall_readings(),
         }
 

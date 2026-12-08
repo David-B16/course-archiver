@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from .core import esc, rel_link, today, write_text
+from .media import VIDEO_JS, needs_js
 
 PLATFORM_COLORS = {"Canvas": "#c8432b", "Coursera": "#1f5fd1", "Perusall": "#14857f"}
 
@@ -95,6 +96,21 @@ background:var(--soft);line-height:1.8}
 .transcript span:hover{background:var(--chip)}
 .transcript span.now{background:#ffe58a;color:#111}
 mark{background:#ffe58a;color:#111;border-radius:2px}
+.vp{margin:1rem 0}
+.player.audio{background:none}.player.audio audio{width:100%}
+details.tx{margin-top:.6rem}details.tx>summary{cursor:pointer;font-weight:600;margin-bottom:.4rem}
+.vcard{max-width:640px;margin:1rem 0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--panel)}
+.vitem{margin:1.2rem 0 1.6rem;padding:.2rem .1rem;scroll-margin-top:5rem}.vitem h3{margin:.2rem 0}.vitem .vcard,.vitem .vp{margin-top:.5rem}
+.hl{outline:3px solid var(--accent);outline-offset:6px;border-radius:10px}
+.vplay{position:relative;display:block;width:100%;aspect-ratio:16/9;padding:0;border:0;background:#111;cursor:pointer}
+.vplay img{width:100%;height:100%;object-fit:cover;display:block}
+.vnone{display:flex;align-items:center;justify-content:center;height:100%;color:#bbb;font-size:1.1rem}
+.vbtn{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:4.2rem;height:3rem;border-radius:12px;
+background:rgba(0,0,0,.72);color:#fff;font-size:1.4rem;line-height:3rem;text-align:center}
+.vplay:hover .vbtn{background:#c4302b}
+.vframe{display:block;width:100%;aspect-ratio:16/9;border:0}
+.vmeta{padding:.55rem .8rem;font-size:.9rem}.vmeta b{display:block}.vmeta span{color:var(--muted)}
+.vwarn{margin:0;padding:.5rem .8rem;background:var(--soft);font-size:.88rem;border-top:1px solid var(--line)}
 @media (max-width:820px){.wrap{display:block}.side{min-height:0;border-right:0;border-bottom:1px solid var(--line);
 padding:.6rem 1rem;display:flex;flex-wrap:wrap;gap:.2rem}.side .ct{width:100%;margin:.2rem 0}
 .side a{display:inline-block}main{padding:1rem 1rem 3rem}.bar form{flex-basis:50%}}
@@ -171,11 +187,11 @@ def render(root, path, title, body, ctx=None, kind="", active=None, crumbs=(), p
         '<form action="%s"><input type="search" name="q" placeholder="Search all saved courses…" '
         'aria-label="Search"></form></header>'
         '<div class="wrap">%s<main><nav class="crumbs">%s</nav><h1>%s</h1>%s<div class="body">%s</div>%s</main></div>'
-        "<footer>Saved %s%s with Course Archiver. This is your personal offline copy.</footer>"
+        "<footer>Saved %s%s with Course Archiver. This is your personal offline copy.</footer>%s"
         "</body></html>"
     ) % (esc(full_title), metas, CSS, style, home, rel_link(root / "search.html", here), side, crumb_html,
          esc(title), ('<p class="sub">%s</p>' % subtitle) if subtitle else "", body, pager_html,
-         ("from " + esc(platform) + " ") if platform else "", "on " + today())
+         ("from " + esc(platform) + " ") if platform else "", "on " + today(), VIDEO_JS if needs_js(body) else "")
 
 
 def write_page(root, path, title, body, **kw):

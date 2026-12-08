@@ -208,7 +208,46 @@ def rebuild(root):
     build_home(root, m)
     build_timeline(root, m)
     build_log(root, m)
+    write_viewer(root)
     return build_search(root)
+
+
+WIN_VIEWER = """@echo off
+rem Opens your course archive in the browser (needed for YouTube videos). Keep this window open while browsing.
+cd /d "%~dp0"
+where py >nul 2>nul && (py view_archive.py & exit /b 0)
+where python >nul 2>nul && (python view_archive.py & exit /b 0)
+echo Python is not installed, so the archive opens straight from disk instead (YouTube videos won't play inside it).
+start "" "index.html"
+pause
+"""
+
+MAC_VIEWER = """#!/bin/sh
+# Opens your course archive in the browser (needed for YouTube videos). Keep this window open while browsing.
+cd "$(dirname "$0")"
+if command -v python3 >/dev/null 2>&1; then exec python3 view_archive.py; fi
+open index.html
+"""
+
+
+def write_viewer(root):
+    """Put a small 'View archive' launcher in the archive, so it can be served locally (YouTube needs that)."""
+    root = Path(root)
+    src = Path(__file__).with_name("server.py")
+    try:
+        code = src.read_text(encoding="utf-8")
+        write_text(root / "view_archive.py", code)
+        with open(lp(root / "View archive (Windows).bat"), "w", encoding="utf-8", newline="\r\n") as f:
+            f.write(WIN_VIEWER)
+        mac = root / "View archive (Mac).command"
+        with open(lp(mac), "w", encoding="utf-8", newline="\n") as f:
+            f.write(MAC_VIEWER)
+        try:
+            os.chmod(lp(mac), 0o755)
+        except OSError:
+            pass
+    except OSError:
+        pass  # a read-only copy of the archive still works from disk
 
 
 def has_archive(root):

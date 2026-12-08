@@ -16,7 +16,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
-from . import VERSION, browser, canvas, coursera, library, perusall
+from . import VERSION, browser, canvas, coursera, library, perusall, server
 from .core import ApiError, Cancelled, Reporter, load_manifest, safe_name
 
 SETTINGS = Path.home() / ".course_archiver.json"
@@ -747,6 +747,7 @@ class App(tk.Tk):
         self.settings = load_settings()
         self.q = queue.Queue()
         self.stop_event = None
+        self._server, self._server_url, self._server_root = None, None, None
         self.busy = False
         self._style()
 
@@ -830,7 +831,19 @@ class App(tk.Tk):
             return
         if not (root / "index.html").exists():
             library.rebuild(root)
-        webbrowser.open((root / "index.html").as_uri())
+        # Served from this computer rather than opened from disk, so YouTube videos can play inside the pages.
+        url = None
+        try:
+            if self._server and self._server_root != root:
+                self._server.shutdown()
+                self._server = None
+            if not self._server:
+                self._server, self._server_url = server.serve(root)
+                self._server_root = root
+            url = self._server_url + "index.html"
+        except OSError:
+            url = None
+        webbrowser.open(url or (root / "index.html").as_uri())
 
     def log(self, msg):
         self.logbox.configure(state="normal")
