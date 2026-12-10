@@ -101,7 +101,10 @@ Perusall has no student export, so the app **records what you see** and turns it
    **Scroll and screenshot**, and click **Capture**. The app scrolls through the reading, takes a screenshot of
    each screen, and saves them as one PDF next to that reading in your archive. Don't scroll the browser while
    it works.
-4. For ordinary pages such as **My scores**, choose **Print to PDF** instead (the text stays selectable).
+4. **Readings in several parts** ("Part 1 of 3"): the app goes through every part by itself. Documents are saved
+   as one PDF per part, and YouTube or Vimeo videos are kept as links (with title and thumbnail) that play on the
+   reading's page in your archive. The parts are listed in the same order as in Perusall.
+5. For ordinary pages such as **My scores**, choose **Print to PDF** instead (the text stays selectable).
 
 Publisher readings are licensed: keep the PDFs for your own study and don't share them. The capture browser uses
 its own profile, so your everyday browser isn't touched. **Forget browser sign-ins** signs it out of everything.

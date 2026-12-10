@@ -7,11 +7,13 @@
 
 import datetime as _dt
 import shutil
+import time
 import urllib.parse
 from pathlib import Path
 
-from .core import (Namer, ensure_dir, esc, exists, file_size, fmt_date, human_size, load_manifest, lp, posix_rel,
-                   read_json, rel_link, safe_name, today, update_manifest, write_json)
+from . import browser, media
+from .core import (HttpClient, Namer, Reporter, ensure_dir, esc, exists, file_size, fmt_date, human_size,
+                   load_manifest, lp, posix_rel, read_json, rel_link, safe_name, today, update_manifest, write_json)
 from .pages import CourseCtx, item_row, link_or_text, write_page
 
 DATA = "_perusall.json"
@@ -116,31 +118,191 @@ def add_reading(root, folder, title):
         build(root)
 
 
-def attach_files(root, folder, title, paths):
-    """Copy files (PDF prints, screenshots, articles) next to a reading. Returns how many were copied."""
-    data = load_courses(root)[folder]
+def _reading(data, title):
     r = find_reading(data, title)
     if r is None:
         r = new_reading(title)
         data["readings"].append(r)
+    return r
+
+
+def _copy_in(root, folder, title, r, paths):
+    """Copy files into the reading's folder. Returns {source path: path relative to the course folder}."""
     dest_dir = base(root) / folder / safe_name(title, 50)
     ensure_dir(dest_dir)
     namer = Namer()
     for p in dest_dir.iterdir():
         namer.get(p.name)
-    n = 0
+    out = {}
     for src in paths:
         src = Path(src)
         if not src.is_file():
             continue
-        name = namer.get(safe_name(src.stem, 60), src.suffix[:10])
-        dest = dest_dir / name
+        dest = dest_dir / namer.get(safe_name(src.stem, 60), src.suffix[:10])
         shutil.copy2(lp(src), lp(dest))
-        r["files"].append(posix_rel(dest, base(root) / folder))
-        n += 1
+        out[src] = posix_rel(dest, base(root) / folder)
+        r["files"].append(out[src])
+    return out
+
+
+def attach_files(root, folder, title, paths):
+    """Copy files (PDF prints, screenshots, articles) next to a reading. Returns how many were copied."""
+    data = load_courses(root)[folder]
+    r = _reading(data, title)
+    n = len(_copy_in(root, folder, title, r, paths))
     save_course(root, folder, data)
     build(root)
     return n
+
+
+# --------------------------------------------------------------------------
+# Capturing a reading from the capture browser, part by part
+# --------------------------------------------------------------------------
+# A Perusall assignment can have several parts (documents and YouTube/Vimeo videos), shown one at a time with a
+# "Part 1 of 3" pager. Documents are scrolled through and saved as PDFs; videos are kept as links that play in the
+# archive's video player (Perusall's player is a YouTube or Vimeo embed).
+
+PARTS_JS = r"""(() => {
+  const txt = e => ((e && e.innerText) || '').trim();
+  const pager = document.querySelector('.p-paginator-current');
+  const m = /Part\s+(\d+)\s+of\s+(\d+)/i.exec(txt(pager));
+  const cur = /[?&]part=(\d+)/.exec(location.search);
+  const parts = [...document.querySelectorAll('ol.part-selector > li')].map((li, i) => ({
+    n: parseInt(txt(li.querySelector('.part-number')), 10) || i + 1,
+    title: txt(li.querySelector('.p-card-title')), sub: txt(li.querySelector('.p-card-subtitle'))}));
+  return {count: m ? +m[2] : Math.max(1, parts.length), current: m ? +m[1] : (cur ? +cur[1] : 1), parts: parts};
+})()"""
+
+CURRENT_PART_JS = r"""(() => { const m = /Part\s+(\d+)\s+of/i.exec(((document.querySelector('.p-paginator-current')
+  || {}).innerText) || ''); const u = /[?&]part=(\d+)/.exec(location.search); return m ? +m[1] : (u ? +u[1] : 1); })()"""
+
+GOTO_PART_JS = r"""((n) => {
+  const jump = document.querySelector('button[aria-label="Jump to part ' + n + '"]');
+  if (jump) { jump.click(); return 'jump'; }
+  const page = [...document.querySelectorAll('.p-paginator-page')].find(b => b.innerText.trim() === String(n));
+  if (page) { page.click(); return 'page'; }
+  const cur = /Part\s+(\d+)\s+of/i.exec((document.querySelector('.p-paginator-current') || {}).innerText || '');
+  const btn = document.querySelector(cur && +cur[1] > n ? '.p-paginator-prev' : '.p-paginator-next');
+  if (btn && !btn.disabled) { btn.click(); return 'step'; }
+  return '';
+})(%d)"""
+
+FIND_VIDEO_JS = r"""(() => {
+  const f = document.querySelector('.plyr iframe, iframe[id^="youtube-"], iframe[id^="vimeo-"], ' +
+    'iframe[src*="youtube.com/embed"], iframe[src*="youtube-nocookie.com/embed"], iframe[src*="player.vimeo.com"]');
+  if (f && f.src) return {src: f.src, title: (f.title || '').replace(/^Player for /, '')};
+  const v = document.querySelector('.plyr video, video');
+  const src = v && (v.currentSrc || v.src);
+  return src && /^https?:/.test(src) ? {src: src, title: ''} : null;
+})()"""
+
+
+def _goto_part(s, n, rep):
+    for _ in range(60):  # one click, or stepping with Next/Previous when the part isn't listed
+        rep.check()
+        if s.js(CURRENT_PART_JS) == n:
+            break
+        if not s.js(GOTO_PART_JS % n):
+            raise browser.BrowserError("Couldn't open part %d of the reading. Open the reading's "
+                                       "Assignment information panel and try again." % n)
+        for _ in range(30):
+            time.sleep(0.5)
+            if s.js(CURRENT_PART_JS) == n:
+                break
+    else:
+        raise browser.BrowserError("Couldn't open part %d of the reading." % n)
+    time.sleep(2.5)  # let the document or player draw
+
+
+def _find_video(s, seconds):
+    end = time.time() + seconds
+    while True:
+        v = s.js(FIND_VIDEO_JS)
+        if v or time.time() >= end:
+            return v
+        time.sleep(0.5)
+
+
+def capture_reading(tab, workdir, name, reporter=None):
+    """Save every part of the Perusall reading open in `tab`.
+
+    Returns [{n, title, sub, kind: "document" | "video", pdf: Path, screens, url}] in part order.
+    """
+    rep = reporter or Reporter()
+    s = browser.Session(tab)
+    try:
+        s.call("Page.bringToFront")
+        info = s.js(PARTS_JS) or {}
+        count, start = int(info.get("count") or 1), int(info.get("current") or 1)
+        meta = {p["n"]: p for p in info.get("parts") or []}
+        results = []
+        for n in range(1, count + 1):
+            rep.set_span((n - 1) / count, n / count)
+            m = meta.get(n, {})
+            title = m.get("title") or (("Part %d" % n) if count > 1 else name)
+            sub = m.get("sub") or ""
+            rep.step(0, "Part %d of %d: %s" % (n, count, title))
+            if count > 1:
+                _goto_part(s, n, rep)
+            video = _find_video(s, 15 if "video" in sub.lower() else 2)
+            if video:
+                info_v = media.embed_info(video["src"])
+                results.append({"n": n, "title": title if m.get("title") else (video["title"] or title), "sub": sub,
+                                "kind": "video", "url": info_v["watch"] if info_v else video["src"]})
+                rep.log("      part %d: video \"%s\"" % (n, results[-1]["title"]))
+                continue
+            # The PDFs go into the reading's own folder, so a part only needs its number and title.
+            stem = ("Part %d - %s" % (n, safe_name(title, 48))) if count > 1 else (
+                "%s - %s" % (safe_name(name, 45), _dt.date.today().isoformat()))
+            dest = Path(workdir) / (stem + ".pdf")
+            screens = browser.capture(tab, dest, mode="scroll", reporter=rep)
+            results.append({"n": n, "title": title, "sub": sub, "kind": "document", "pdf": dest, "screens": screens})
+            rep.log("      part %d: \"%s\" (%d screens)" % (n, title, screens))
+        if count > 1 and start != count:
+            try:
+                _goto_part(s, start, rep)  # leave the reading where the user had it
+            except browser.BrowserError:
+                pass
+        return results
+    finally:
+        s.close()
+
+
+def _save_thumb(info, dest):
+    """Download a video's thumbnail (YouTube directly, Vimeo through its oEmbed). Returns True if saved."""
+    try:
+        client = HttpClient({}, set())
+        url = info.get("thumb")
+        if not url and media.oembed_url(info):
+            url = (client.get_json(media.oembed_url(info)) or {}).get("thumbnail_url")
+        return bool(url) and bool(client.download(url, dest))
+    except Exception:  # no internet or a private video: the card works without a picture
+        return False
+
+
+def save_capture(root, folder, title, results):
+    """File a capture_reading() result under the reading: the PDFs, plus the list of parts with the videos."""
+    data = load_courses(root)[folder]
+    r = _reading(data, title)
+    copied = _copy_in(root, folder, title, r, [x["pdf"] for x in results if x.get("pdf")])
+    parts = []
+    for x in results:
+        part = {"n": x["n"], "title": x["title"], "sub": x.get("sub") or "", "kind": x["kind"]}
+        if x.get("pdf"):
+            part["file"] = copied.get(Path(x["pdf"]))
+        if x.get("url"):
+            part["url"] = x["url"]
+            info = media.embed_info(x["url"])
+            if info:
+                thumb = base(root) / folder / safe_name(title, 50) / ("%s.jpg" % safe_name(info["key"], 60))
+                if (exists(thumb) and file_size(thumb) > 0) or _save_thumb(info, thumb):
+                    part["thumb"] = posix_rel(thumb, base(root) / folder)
+        parts.append(part)
+    if len(parts) > 1 or any(p["kind"] == "video" for p in parts):
+        r["parts"] = parts
+    save_course(root, folder, data)
+    build(root)
+    return parts
 
 
 def set_notes(root, folder, title, text):
@@ -164,6 +326,27 @@ def get_notes(root, folder, title):
 # Pages
 # --------------------------------------------------------------------------
 
+def _parts_html(parts, d):
+    """The reading's parts in Perusall's order: each document's PDF, and a player for each video."""
+    out = []
+    for p in parts:
+        head = "<b>Part %s · %s</b>%s" % (esc(p.get("n")), esc(p.get("title")),
+                                         (" <span class='meta'>(%s)</span>" % esc(p["sub"])) if p.get("sub") else "")
+        if p.get("kind") == "video" and p.get("url"):
+            info = media.embed_info(p["url"]) or {"provider": "other", "embed": p["url"], "watch": p["url"]}
+            thumb = d / p["thumb"] if p.get("thumb") and exists(d / p["thumb"]) else None
+            out.append("<div class='vitem'><p>🎬 %s</p>%s</div>" % (
+                head, media.card_html(info, p.get("title") or "Video", rel_link(thumb, d) if thumb else None)))
+            continue
+        f = d / p["file"] if p.get("file") else None
+        if f and exists(f):
+            out.append("<p>📄 %s<br>📎 <a href='%s'>%s</a> <span class='meta'>%s</span></p>"
+                       % (head, rel_link(f, d), esc(f.name), esc(human_size(file_size(f)))))
+        else:
+            out.append("<p>📄 %s <span class='meta'>(not saved)</span></p>" % head)
+    return "<div class='parts'>%s</div>" % "".join(out)
+
+
 def _sorted_readings(data):
     return sorted(data["readings"], key=lambda r: (r.get("title") == SCORES, r.get("due") or "9999", r.get("title") or ""))
 
@@ -185,10 +368,18 @@ def build(root):
         rows, notes_parts, timeline = [], [], []
         for r in readings:
             anchor = "r%d" % (readings.index(r) + 1)
-            files = [d / f for f in r.get("files", [])]
+            parts = r.get("parts") or []
+            in_parts = {p.get("file") for p in parts if p.get("file")}
+            files = [d / f for f in r.get("files", []) if f not in in_parts]
+            n_videos = sum(1 for p in parts if p.get("kind") == "video")
             tags = ""
             if r.get("notes"):
                 tags += '<span class="tag ok">my notes</span>'
+            if parts:
+                tags += '<span class="tag ok">%d parts</span>' % len(parts) if len(parts) > 1 else ""
+                if n_videos:
+                    tags += '<a class="tag ok" href="notes.html#%s">▶ %d video%s</a>' % (
+                        anchor, n_videos, "s" if n_videos > 1 else "")
             if files:
                 tags += '<span class="tag ok">%d file%s</span>' % (len(files), "s" if len(files) > 1 else "")
             meta = []
@@ -215,7 +406,11 @@ def build(root):
             body = []
             if r.get("notes"):
                 body.append('<div class="box content">%s</div>' % esc(r["notes"]).replace("\n", "<br>"))
+            if parts:
+                body.append(_parts_html(parts, d))
             if files:
+                if parts:
+                    body.append("<h3>Other files</h3>")
                 items = []
                 for p in files:
                     if not exists(p):

@@ -576,7 +576,9 @@ class PerusallTab(ttk.Frame):
         ttk.Radiobutton(frm, text="Print to PDF: best for ordinary pages such as My scores (text stays selectable)",
                         variable=mode, value="print").pack(anchor="w")
         ttk.Label(frm, style="Muted.TLabel", wraplength=px(560), justify="left", text=(
-            "Keep the capture browser open and don't scroll it while it works. Long readings take a minute or two."
+            "Perusall readings with several parts are saved part by part: documents as PDFs, and YouTube or Vimeo "
+            "videos as links that play in your archive. Keep the capture browser open and don't scroll it while it "
+            "works. Long readings take a minute or two."
         )).pack(anchor="w", pady=(10, 0))
         row = ttk.Frame(frm)
         row.pack(fill="x", pady=(12, 0))
@@ -591,6 +593,9 @@ class PerusallTab(ttk.Frame):
             def work(rep):
                 tmp = Path(tempfile.mkdtemp(prefix="capture-"))
                 try:
+                    if how == "scroll" and "perusall.com" in (tab.get("url") or "").lower():
+                        parts = perusall.capture_reading(tab, tmp, name, reporter=rep)
+                        return perusall.save_capture(root, folder, name, parts)
                     dest = tmp / ("%s - %s.pdf" % (safe_name(name, 50), _dt.date.today().isoformat()))
                     n = browser.capture(tab, dest, mode=how, reporter=rep)
                     perusall.attach_files(root, folder, name, [dest])
@@ -602,6 +607,13 @@ class PerusallTab(ttk.Frame):
                 self.app.lift()
                 self.app.focus_force()
                 self.refresh()
+                if isinstance(n, list):  # a Perusall reading, part by part
+                    docs = sum(1 for p in n if p["kind"] == "document")
+                    vids = len(n) - docs
+                    what = ", ".join(x for x in (("%d PDF%s" % (docs, "s" if docs != 1 else "")) if docs else "",
+                                                 ("%d video%s" % (vids, "s" if vids != 1 else "")) if vids else "") if x)
+                    self.app.log("Perusall: saved \"%s\" (%s)." % (name, what or "nothing to save"))
+                    return
                 self.app.log("Perusall: saved \"%s\" as a PDF%s." % (name, (" (%d screens)" % n) if how == "scroll" else ""))
 
             def failed(e):
