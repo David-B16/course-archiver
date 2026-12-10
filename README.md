@@ -98,12 +98,13 @@ Perusall has no student export, so the app **records what you see** and turns it
 2. Open a Perusall reading through its Canvas link, and set up the view you want to keep (for example, with the
    comments panel open).
 3. In the app, select the reading (or its course) and click **Capture page to PDF…**. Pick the page, keep
-   **Scroll and screenshot**, and click **Capture**. The app scrolls through the reading, takes a screenshot of
-   each screen, and saves them as one PDF next to that reading in your archive. Don't scroll the browser while
-   it works.
-4. **Readings in several parts** ("Part 1 of 3"): the app goes through every part by itself. Documents are saved
-   as one PDF per part, and YouTube or Vimeo videos are kept as links (with title and thumbnail) that play on the
-   reading's page in your archive. The parts are listed in the same order as in Perusall.
+   **Long screenshot**, and click **Capture**. The app scrolls through the reading and saves it as **one long
+   PDF page**, exactly as it looks in Perusall: the header and instructions panel at the top, then the whole
+   document as one continuous strip with your highlights and comments. Don't scroll the browser while it works.
+4. **Readings in several parts** ("Part 1 of 3"): the app goes through every part by itself. Each document part
+   becomes its own long PDF, and YouTube or Vimeo videos are kept as links (with title and thumbnail) that play on
+   the reading's page in your archive. The parts are listed in the same order as in Perusall. Capturing a
+   reading again replaces the PDFs from its previous capture.
 5. For ordinary pages such as **My scores**, choose **Print to PDF** instead (the text stays selectable).
 
 Publisher readings are licensed: keep the PDFs for your own study and don't share them. The capture browser uses

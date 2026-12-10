@@ -252,10 +252,14 @@ FIND_SCROLLER = r"""(() => {
     consider(el, Math.max(0, r.width) * Math.max(0, r.height));
   }
   window.__caScroller = best;
-  return best ? {height: best.scrollHeight, view: best.clientHeight} : null;
+  if (!best) return null;
+  const isRoot = best === root, r = best.getBoundingClientRect();
+  return {height: best.scrollHeight, view: best.clientHeight, vw: innerWidth, vh: innerHeight, root: isRoot,
+          x: isRoot ? 0 : r.left + best.clientLeft, y: isRoot ? 0 : r.top + best.clientTop,
+          w: isRoot ? root.clientWidth : best.clientWidth, h: best.clientHeight};
 })()"""
 
-SCROLL_TO = "(() => { const e = window.__caScroller; e.scrollTop = %d; return e.scrollTop; })()"
+SCROLL_TO = "(() => { const e = window.__caScroller; e.scrollTop = %.1f; return e.scrollTop; })()"
 
 
 def _jpeg_size(b):
@@ -275,24 +279,31 @@ def _jpeg_size(b):
     raise BrowserError("Unreadable screenshot")
 
 
-def jpegs_to_pdf(images, dest, page_width=595.0):
-    """Write a PDF with one JPEG per page (A4 width, height to match). Standard library only."""
-    objs = {1: b"<< /Type /Catalog /Pages 2 0 R >>"}
-    kids = []
-    n = 3
-    for img in images:
-        w, h = _jpeg_size(img)
-        pw, ph = page_width, page_width * h / w
-        page, xo, content = n, n + 1, n + 2
-        n += 3
-        kids.append(page)
-        draw = ("q %.2f 0 0 %.2f 0 0 cm /Im0 Do Q" % (pw, ph)).encode()
-        objs[page] = ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /XObject << /Im0 %d 0 R >> >> "
-                      "/Contents %d 0 R >>" % (pw, ph, xo, content)).encode()
-        objs[xo] = (("<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 "
-                     "/Filter /DCTDecode /Length %d >>\nstream\n" % (w, h, len(img))).encode() + img + b"\nendstream")
-        objs[content] = b"<< /Length %d >>\nstream\n" % len(draw) + draw + b"\nendstream"
-    objs[2] = ("<< /Type /Pages /Kids [%s] /Count %d >>" % (" ".join("%d 0 R" % k for k in kids), len(kids))).encode()
+MAX_PDF_SIDE = 14400.0  # the largest page PDF readers promise to open (200 inches)
+
+
+def long_page_pdf(pieces, width, height, dest):
+    """Write a one-page PDF of `width` x `height` (CSS pixels), with JPEG pieces placed on it.
+
+    pieces: [(jpeg bytes, x, y, w, h)] in CSS pixels from the top-left. Later pieces are drawn over earlier ones.
+    Standard library only.
+    """
+    s = min(1.0, MAX_PDF_SIDE / max(height, 1), MAX_PDF_SIDE / max(width, 1))
+    pw, ph = width * s, height * s
+    objs = {1: b"<< /Type /Catalog /Pages 2 0 R >>", 2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"}
+    draw, names = [], []
+    n = 5
+    for i, (img, x, y, w, h) in enumerate(pieces):
+        iw, ih = _jpeg_size(img)
+        names.append("/Im%d %d 0 R" % (i, n))
+        objs[n] = (("<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+                    "/Filter /DCTDecode /Length %d >>\nstream\n" % (iw, ih, len(img))).encode() + img + b"\nendstream")
+        draw.append("q %.3f 0 0 %.3f %.3f %.3f cm /Im%d Do Q" % (w * s, h * s, x * s, ph - (y + h) * s, i))
+        n += 1
+    content = "\n".join(draw).encode()
+    objs[3] = ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Resources << /XObject << %s >> >> "
+               "/Contents 4 0 R >>" % (pw, ph, " ".join(names))).encode()
+    objs[4] = b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream"
     out = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
     offsets = {}
     for i in sorted(objs):
@@ -308,12 +319,22 @@ def jpegs_to_pdf(images, dest, page_width=595.0):
         f.write(out)
 
 
+def _shot(s, clip=None):
+    params = {"format": "jpeg", "quality": 85}
+    if clip:
+        x, y, w, h = clip
+        params["clip"] = {"x": x, "y": y, "width": w, "height": h, "scale": 1}
+    return base64.b64decode(s.call("Page.captureScreenshot", **params)["data"])
+
+
 def capture(tab, dest, mode="scroll", wait=1.2, reporter=None, max_steps=400):
     """Save the page open in `tab` as a PDF at `dest`.
 
-    mode "scroll": scroll through the page taking screenshots (works for reading apps like Perusall, keeps
-    highlights and comment bubbles exactly as shown). mode "print": the browser's own print-to-PDF (selectable
-    text, best for ordinary web pages). Returns the number of PDF pages.
+    mode "scroll": one long PDF page showing the whole page exactly as it looks, like a full-page screenshot.
+    The window is captured once (header, toolbars, side panels), then the part that scrolls (Perusall's reading
+    panel, or the page itself) is scrolled one screen at a time and each newly shown strip is added below, so the
+    document reads as one continuous strip with its highlights and comment bubbles. mode "print": the browser's
+    own print-to-PDF (selectable text, best for ordinary web pages). Returns the number of screens captured.
     """
     rep = reporter or Reporter()
     s = Session(tab)
@@ -329,31 +350,43 @@ def capture(tab, dest, mode="scroll", wait=1.2, reporter=None, max_steps=400):
             rep.step(1.0)
             return 1
         info = s.js(FIND_SCROLLER)
-        shots = []
         if not info:  # nothing scrolls: one screenshot is the whole page
-            shots.append(base64.b64decode(s.call("Page.captureScreenshot", format="jpeg", quality=85)["data"]))
-        else:
-            view = max(200, int(info["view"]))
-            step = max(150, int(view * 0.9))  # 10% overlap so no line is cut in half
-            s.js(SCROLL_TO % 0)
-            time.sleep(wait)
-            pos, last = 0, -1
-            for k in range(max_steps):
-                rep.check()
-                height = s.js("window.__caScroller.scrollHeight") or info["height"]
-                rep.step(min(0.97, (pos + view) / max(1, height)), "Capturing screen %d (%d%%)…"
-                         % (k + 1, min(100, 100 * (pos + view) // max(1, height))))
-                shots.append(base64.b64decode(s.call("Page.captureScreenshot", format="jpeg", quality=85)["data"]))
-                if pos + view >= height - 2:
-                    break
-                pos = s.js(SCROLL_TO % (pos + step))
-                if pos == last:  # the page stopped scrolling
-                    break
-                last = pos
-                time.sleep(wait)  # give lazy-loading pages time to draw
+            vw, vh = s.js("[innerWidth, innerHeight]")
+            long_page_pdf([(_shot(s), 0, 0, vw, vh)], vw, vh, dest)
+            return 1
+        vw, vh = info["vw"], info["vh"]
+        x, y, w, h = info["x"], info["y"], info["w"], info["h"]
+        s.js(SCROLL_TO % 0)
+        time.sleep(wait)
+        rep.step(0.0, "Capturing screen 1…")
+        pieces = [(_shot(s), 0, 0, vw, vh)]  # the whole window: header, toolbar, side panel, first screen
+        pos = 0.0
+        for k in range(max_steps):
+            rep.check()
+            height = s.js("window.__caScroller.scrollHeight") or info["height"]
+            if pos + h >= height - 1:
+                break
+            new = s.js(SCROLL_TO % (pos + h)) or 0.0  # exactly one screen further: no overlap
+            if new <= pos + 0.5:  # the page stopped scrolling
+                break
+            time.sleep(wait)  # give lazy-loading pages time to draw
+            new = s.js("window.__caScroller.scrollTop") or new
+            delta = new - pos
+            rep.step(min(0.97, (new + h) / max(1, height)), "Capturing screen %d (%d%%)…"
+                     % (k + 2, min(100, 100 * (new + h) // max(1, height))))
+            # Only the strip that just scrolled into view, placed right below what is already captured.
+            # (Screenshot clips are measured from the top of the document, which moves when the page itself scrolls.)
+            top = y + h - delta + (new if info.get("root") else 0)
+            pieces.append((_shot(s, (x, top, w, delta)), x, y + pos + h, w, delta))
+            pos = new
+        end = y + pos + h
+        if not info.get("root") and vh - (y + h) > 1:  # anything under the scrolling panel (a pager, a footer) goes at the very bottom
+            pieces.append((_shot(s, (0, y + h, vw, vh - (y + h))), 0, end, vw, vh - (y + h)))
+            end += vh - (y + h)
         rep.step(0.99, "Writing the PDF…")
-        jpegs_to_pdf(shots, dest)
-        return len(shots)
+        long_page_pdf(pieces, vw, max(end, vh), dest)
+        s.js(SCROLL_TO % 0)
+        return len(pieces)
     finally:
         s.close()
 

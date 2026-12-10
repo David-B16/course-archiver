@@ -6,6 +6,7 @@
 """
 
 import datetime as _dt
+import os
 import shutil
 import time
 import urllib.parse
@@ -284,6 +285,14 @@ def save_capture(root, folder, title, results):
     """File a capture_reading() result under the reading: the PDFs, plus the list of parts with the videos."""
     data = load_courses(root)[folder]
     r = _reading(data, title)
+    # A new capture of the reading replaces the PDFs of the previous one (files you attached yourself stay).
+    for old in [p["file"] for p in r.get("parts") or [] if p.get("file")]:
+        if old in r["files"]:
+            r["files"].remove(old)
+        try:
+            os.remove(lp(base(root) / folder / old))
+        except OSError:
+            pass
     copied = _copy_in(root, folder, title, r, [x["pdf"] for x in results if x.get("pdf")])
     parts = []
     for x in results:

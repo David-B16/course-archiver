@@ -453,7 +453,7 @@ class PerusallTab(ttk.Frame):
             "Perusall has no student export, so the app records what you see instead. 1) Click Open capture "
             "browser and sign in to Canvas in that window. 2) Open a Perusall reading through its Canvas link and set "
             "the view the way you want it saved (for example with the comments panel open). 3) Select the reading "
-            "below and click Capture page to PDF. The app scrolls through it and saves every screen into one PDF."
+            "below and click Capture page to PDF. The app scrolls through it and saves it as one long PDF page."
         )).pack(anchor="w")
         ttk.Label(self, wraplength=px(840), justify="left", style="Muted.TLabel", text=(
             "Publisher readings are licensed: keep the PDFs for your own study and don't share them. You can also "
@@ -571,8 +571,8 @@ class PerusallTab(ttk.Frame):
         if not title:
             combo.bind("<<ComboboxSelected>>", lambda e: reading.set(browser.clean_title(page.get())))
         mode = tk.StringVar(value="scroll")
-        ttk.Radiobutton(frm, text="Scroll and screenshot: best for Perusall readings (keeps highlights and comments)",
-                        variable=mode, value="scroll").pack(anchor="w")
+        ttk.Radiobutton(frm, text="Long screenshot: one long PDF page, exactly as you see it (best for Perusall "
+                        "readings: keeps highlights and comments)", variable=mode, value="scroll").pack(anchor="w")
         ttk.Radiobutton(frm, text="Print to PDF: best for ordinary pages such as My scores (text stays selectable)",
                         variable=mode, value="print").pack(anchor="w")
         ttk.Label(frm, style="Muted.TLabel", wraplength=px(560), justify="left", text=(
