@@ -200,6 +200,7 @@ class Session:
     def __init__(self, tab):
         self.ws = WebSocket(tab["webSocketDebuggerUrl"], timeout=120)
         self.n = 0
+        self.ignore_busy = False  # see _wait_loaded
 
     def call(self, method, **params):
         self.n += 1
@@ -242,6 +243,7 @@ def cookies_for(url):
 FIND_SCROLLER = r"""(() => {
   const root = document.scrollingElement || document.documentElement;
   let best = null, area = 0;
+  const reader = document.querySelector('main#viewer');  // Perusall's reading panel (its side panel scrolls too)
   const consider = (el, a) => { if (a > area) { area = a; best = el; } };
   if (root.scrollHeight > root.clientHeight + 40) consider(root, innerWidth * innerHeight * 0.9);
   for (const el of document.querySelectorAll('body *')) {
@@ -251,6 +253,7 @@ FIND_SCROLLER = r"""(() => {
     const r = el.getBoundingClientRect();
     consider(el, Math.max(0, r.width) * Math.max(0, r.height));
   }
+  if (reader) best = reader.scrollHeight > reader.clientHeight + 1 ? reader : null;
   window.__caScroller = best;
   if (!best) return null;
   const isRoot = best === root, r = best.getBoundingClientRect();
@@ -327,21 +330,148 @@ def _shot(s, clip=None):
     return base64.b64decode(s.call("Page.captureScreenshot", **params)["data"])
 
 
-def capture(tab, dest, mode="scroll", wait=1.2, reporter=None, max_steps=400):
+# What is still missing from the part of the page that is on screen. Perusall leaves a page of a document empty until
+# it is scrolled to, then fetches it as several image slices (img.chunk), so a page only counts when all are in.
+LOADING_JS = r"""(async () => {
+  const sc = window.__caScroller && window.__caScroller.isConnected ? window.__caScroller : null;
+  const root = document.scrollingElement || document.documentElement;
+  const box = sc && sc !== root ? sc.getBoundingClientRect() : {top: 0, bottom: innerHeight};
+  const where = sc || document;
+  const shown = e => { const r = e.getBoundingClientRect();
+    return r.width > 1 && r.height > 1 && r.bottom > box.top + 1 && r.top < box.bottom - 1; };
+  const loaded = i => i.complete && i.naturalWidth > 0;
+  let missing = 0;
+  const pages = [...where.querySelectorAll('.page-container')].filter(shown);
+  for (const p of pages) {
+    if (!p.querySelector('img, canvas') && !p.innerText.trim()) missing += 10;
+    missing += [...p.querySelectorAll('img.chunk')].filter(i => !loaded(i)).length;
+  }
+  const imgs = [...where.querySelectorAll('img')].filter(shown);
+  missing += imgs.filter(i => !i.complete && !i.classList.contains('chunk')).length;
+  const busy = [...document.querySelectorAll('.p-progressspinner, .page-loader.loading, .p-skeleton, [aria-busy="true"]')]
+    .some(e => { const r = e.getBoundingClientRect(); return r.width > 1 && r.height > 1; });
+  if (!missing && !busy) {  // downloaded: now make sure they are decoded and painted too
+    const pause = ms => new Promise(done => setTimeout(done, ms));
+    await Promise.race([Promise.all(imgs.map(i => i.decode().catch(() => 0)).concat([document.fonts.ready])), pause(3000)]);
+  }
+  return {missing: missing, busy: busy};
+})()"""
+
+
+def _wait_loaded(s, rep, patience=30):
+    """Wait until everything on screen has loaded. Gives up when nothing new has arrived for `patience` seconds.
+
+    Returns what is still missing (0: all there).
+    """
+    began = changed = time.time()
+    before, good = None, 0
+    while True:
+        rep.check()
+        state = s.js(LOADING_JS) or {"missing": 0, "busy": False}
+        now = time.time()
+        if state["missing"] != before:
+            before, changed = state["missing"], now
+        if state["busy"] and not state["missing"] and now - began > 10:
+            s.ignore_busy = True  # a spinner that never goes away isn't about the content
+        if not state["missing"] and (not state["busy"] or s.ignore_busy):
+            good += 1
+            if good >= 2:
+                return 0
+        else:
+            good = 0
+            if now - changed > patience:
+                return state["missing"]
+        time.sleep(0.25)
+
+
+def _warn_missing(rep, screens):
+    if screens:
+        rep.log("      ! %d screen%s may be incomplete: the page took too long to load. Check your internet "
+                "connection, then capture it again." % (screens, "s" if screens > 1 else ""))
+
+
+def _steady_shot(s, clip=None):
+    """A screenshot taken once the picture has stopped changing (late highlights, fading images)."""
+    img = _shot(s, clip)
+    for _ in range(6):
+        time.sleep(0.35)
+        again = _shot(s, clip)
+        if again == img:
+            break
+        img = again
+    return img
+
+
+def _load_all(s, info, rep, max_steps):
+    """Scroll through the whole page once so every part of it loads, and its length settles, before capturing."""
+    pos = s.js(SCROLL_TO % 0) or 0.0
+    patience = 30
+    for _ in range(max_steps):
+        if _wait_loaded(s, rep, patience):
+            patience = 5  # the connection looks stuck: don't wait this long again on every screen
+        height = s.js("window.__caScroller.scrollHeight") or info["height"]
+        rep.step(0.5 * min(1.0, (pos + info["h"]) / max(1, height)), "Loading the page (%d%%)…"
+                 % min(100, 100 * (pos + info["h"]) // max(1, height)))
+        new = s.js(SCROLL_TO % (pos + info["h"])) or 0.0
+        if new <= pos + 0.5:
+            break
+        pos = new
+        time.sleep(0.2)
+
+
+def _strips(s, info, rep, max_steps):
+    """Capture the page as strips. Returns (pieces for long_page_pdf, total height, screens not fully loaded)."""
+    vw, vh = info["vw"], info["vh"]
+    x, y, w, h = info["x"], info["y"], info["w"], info["h"]
+    s.js(SCROLL_TO % 0)
+    time.sleep(0.5)
+    rep.step(0.5, "Capturing screen 1…")
+    unloaded = 1 if _wait_loaded(s, rep, 10) else 0
+    pieces = [(_steady_shot(s), 0, 0, vw, vh)]  # the whole window: header, toolbar, side panel, first screen
+    pos = 0.0
+    for k in range(max_steps):
+        height = s.js("window.__caScroller.scrollHeight") or info["height"]
+        if pos + h >= height - 1:
+            break
+        new = s.js(SCROLL_TO % (pos + h)) or 0.0  # exactly one screen further: no overlap
+        if new <= pos + 0.5:  # the page stopped scrolling
+            break
+        time.sleep(0.3)
+        unloaded += 1 if _wait_loaded(s, rep, 10) else 0
+        new = s.js("window.__caScroller.scrollTop") or new
+        delta = new - pos
+        rep.step(0.5 + 0.47 * min(1.0, (new + h) / max(1, height)), "Capturing screen %d (%d%%)…"
+                 % (k + 2, min(100, 100 * (new + h) // max(1, height))))
+        # Only the strip that just scrolled into view, placed right below what is already captured.
+        # (Screenshot clips are measured from the top of the document, which moves when the page itself scrolls.)
+        top = y + h - delta + (new if info.get("root") else 0)
+        pieces.append((_steady_shot(s, (x, top, w, delta)), x, y + pos + h, w, delta))
+        pos = new
+    end = y + pos + h
+    if not info.get("root") and vh - (y + h) > 1:  # anything under the scrolling panel (a pager, a footer) goes last
+        pieces.append((_shot(s, (0, y + h, vw, vh - (y + h))), 0, end, vw, vh - (y + h)))
+        end += vh - (y + h)
+    return pieces, max(end, vh), unloaded
+
+
+def capture(tab, dest, mode="scroll", reporter=None, max_steps=400):
     """Save the page open in `tab` as a PDF at `dest`.
 
     mode "scroll": one long PDF page showing the whole page exactly as it looks, like a full-page screenshot.
     The window is captured once (header, toolbars, side panels), then the part that scrolls (Perusall's reading
     panel, or the page itself) is scrolled one screen at a time and each newly shown strip is added below, so the
-    document reads as one continuous strip with its highlights and comment bubbles. mode "print": the browser's
+    document reads as one continuous strip with its highlights and comment bubbles. The page is scrolled through
+    once beforehand, and every screen waits until its content has really loaded. mode "print": the browser's
     own print-to-PDF (selectable text, best for ordinary web pages). Returns the number of screens captured.
     """
     rep = reporter or Reporter()
     s = Session(tab)
     try:
         s.call("Page.bringToFront")
+        s.call("Emulation.setFocusEmulationEnabled", enabled=True)  # keep loading even when another window covers it
         time.sleep(0.5)
         if mode == "print":
+            _wait_loaded(s, rep)
             rep.step(0.3, "Printing the page to PDF…")
             data = s.call("Page.printToPDF", printBackground=True, preferCSSPageSize=True)["data"]
             ensure_dir(Path(dest).parent)
@@ -349,42 +479,22 @@ def capture(tab, dest, mode="scroll", wait=1.2, reporter=None, max_steps=400):
                 f.write(base64.b64decode(data))
             rep.step(1.0)
             return 1
+        missing = _wait_loaded(s, rep)
         info = s.js(FIND_SCROLLER)
         if not info:  # nothing scrolls: one screenshot is the whole page
             vw, vh = s.js("[innerWidth, innerHeight]")
-            long_page_pdf([(_shot(s), 0, 0, vw, vh)], vw, vh, dest)
+            long_page_pdf([(_steady_shot(s), 0, 0, vw, vh)], vw, vh, dest)
+            _warn_missing(rep, 1 if missing else 0)
             return 1
-        vw, vh = info["vw"], info["vh"]
-        x, y, w, h = info["x"], info["y"], info["w"], info["h"]
-        s.js(SCROLL_TO % 0)
-        time.sleep(wait)
-        rep.step(0.0, "Capturing screen 1…")
-        pieces = [(_shot(s), 0, 0, vw, vh)]  # the whole window: header, toolbar, side panel, first screen
-        pos = 0.0
-        for k in range(max_steps):
-            rep.check()
-            height = s.js("window.__caScroller.scrollHeight") or info["height"]
-            if pos + h >= height - 1:
-                break
-            new = s.js(SCROLL_TO % (pos + h)) or 0.0  # exactly one screen further: no overlap
-            if new <= pos + 0.5:  # the page stopped scrolling
-                break
-            time.sleep(wait)  # give lazy-loading pages time to draw
-            new = s.js("window.__caScroller.scrollTop") or new
-            delta = new - pos
-            rep.step(min(0.97, (new + h) / max(1, height)), "Capturing screen %d (%d%%)…"
-                     % (k + 2, min(100, 100 * (new + h) // max(1, height))))
-            # Only the strip that just scrolled into view, placed right below what is already captured.
-            # (Screenshot clips are measured from the top of the document, which moves when the page itself scrolls.)
-            top = y + h - delta + (new if info.get("root") else 0)
-            pieces.append((_shot(s, (x, top, w, delta)), x, y + pos + h, w, delta))
-            pos = new
-        end = y + pos + h
-        if not info.get("root") and vh - (y + h) > 1:  # anything under the scrolling panel (a pager, a footer) goes at the very bottom
-            pieces.append((_shot(s, (0, y + h, vw, vh - (y + h))), 0, end, vw, vh - (y + h)))
-            end += vh - (y + h)
+        _load_all(s, info, rep, max_steps)
+        for attempt in range(2):
+            tall = s.js("window.__caScroller.scrollHeight")
+            pieces, height, unloaded = _strips(s, info, rep, max_steps)
+            if s.js("window.__caScroller.scrollHeight") == tall:
+                break  # otherwise the page changed size while being captured, so the strips don't line up: redo it
         rep.step(0.99, "Writing the PDF…")
-        long_page_pdf(pieces, vw, max(end, vh), dest)
+        long_page_pdf(pieces, info["vw"], height, dest)
+        _warn_missing(rep, unloaded)
         s.js(SCROLL_TO % 0)
         return len(pieces)
     finally:

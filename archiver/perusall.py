@@ -7,6 +7,7 @@
 
 import datetime as _dt
 import os
+import re
 import shutil
 import time
 import urllib.parse
@@ -198,21 +199,52 @@ FIND_VIDEO_JS = r"""(() => {
 })()"""
 
 
+# Perusall changes the "Part 4 of 4" label and the address before it swaps the content, so a part only counts as open
+# when both agree, nothing is loading, and the reading panel has something in it.
+READER_JS = r"""(() => {
+  const v = document.querySelector('main#viewer');
+  const num = (re, t) => { const m = re.exec(t || ''); return m ? +m[1] : null; };
+  const big = e => { const r = e.getBoundingClientRect(); return r.width > 1 && r.height > 1; };
+  return {label: num(/Part\s+(\d+)\s+of/i, (document.querySelector('.p-paginator-current') || {}).innerText),
+    address: num(/[?&]part=(\d+)/, location.search), reading: /[?&]assignmentId=/.test(location.search),
+    loading: [...document.querySelectorAll('.p-progressspinner, .page-loader.loading')].some(big),
+    content: !!v && (!!v.querySelector('.page-container, .plyr, iframe, img, canvas, video') || v.innerText.trim().length > 200)};
+})()"""
+
+
+def _wait_part(s, n, rep, seconds=60):
+    """Wait until part n (None: whichever is open) is really on screen. Returns False if it doesn't get there."""
+    end, good, here = time.time() + seconds, 0, False
+    while time.time() < end:
+        rep.check()
+        st = s.js(READER_JS)
+        here = not st["loading"] and (n is None or (st["label"] in (None, n) and st["address"] in (None, n)))
+        good = good + 1 if here and st["content"] else 0
+        if good >= 2:
+            return True
+        if n is None and not st["reading"]:
+            return True  # some other Perusall page, such as My scores
+        time.sleep(0.4)
+    if here:
+        rep.log("      ! this part is slow to load, so it may be incomplete")
+    return here
+
+
 def _goto_part(s, n, rep):
     for _ in range(60):  # one click, or stepping with Next/Previous when the part isn't listed
         rep.check()
-        if s.js(CURRENT_PART_JS) == n:
+        before = s.js(CURRENT_PART_JS)
+        if before == n:
             break
         if not s.js(GOTO_PART_JS % n):
             raise browser.BrowserError("Couldn't open part %d of the reading. Open the reading's "
                                        "Assignment information panel and try again." % n)
-        for _ in range(30):
+        for _ in range(60):
             time.sleep(0.5)
-            if s.js(CURRENT_PART_JS) == n:
+            if s.js(CURRENT_PART_JS) != before:
                 break
-    else:
-        raise browser.BrowserError("Couldn't open part %d of the reading." % n)
-    time.sleep(2.5)  # let the document or player draw
+    if not _wait_part(s, n, rep):
+        raise browser.BrowserError("Part %d of the reading didn't load. Check your internet connection and try again." % n)
 
 
 def _find_video(s, seconds):
@@ -233,7 +265,18 @@ def capture_reading(tab, workdir, name, reporter=None):
     s = browser.Session(tab)
     try:
         s.call("Page.bringToFront")
+        s.call("Emulation.setFocusEmulationEnabled", enabled=True)  # keep loading even when another window covers it
+        rep.step(0, "Waiting for the reading to load…")
+        _wait_part(s, None, rep)
         info = s.js(PARTS_JS) or {}
+        for k in range(40):  # the list of parts arrives a little later, and its titles after that
+            listed = info.get("parts") or []
+            if int(info.get("count") or 1) < 2 or (listed and all(p["title"] for p in listed)):
+                break
+            if not listed and k >= 10:
+                break  # the Assignment information panel is closed, so there is no list
+            time.sleep(0.5)
+            info = s.js(PARTS_JS) or {}
         count, start = int(info.get("count") or 1), int(info.get("current") or 1)
         meta = {p["n"]: p for p in info.get("parts") or []}
         results = []
@@ -245,7 +288,12 @@ def capture_reading(tab, workdir, name, reporter=None):
             rep.step(0, "Part %d of %d: %s" % (n, count, title))
             if count > 1:
                 _goto_part(s, n, rep)
-            video = _find_video(s, 15 if "video" in sub.lower() else 2)
+            # "Full video" / "Entire document": only look for a player where there is one
+            video = None
+            if "video" in sub.lower() or s.js("!!document.querySelector('main#viewer .plyr')"):
+                video = _find_video(s, 30)
+            elif not sub:
+                video = _find_video(s, 2)
             if video:
                 info_v = media.embed_info(video["src"])
                 results.append({"n": n, "title": title if m.get("title") else (video["title"] or title), "sub": sub,
@@ -286,7 +334,11 @@ def save_capture(root, folder, title, results):
     data = load_courses(root)[folder]
     r = _reading(data, title)
     # A new capture of the reading replaces the PDFs of the previous one (files you attached yourself stay).
-    for old in [p["file"] for p in r.get("parts") or [] if p.get("file")]:
+    previous = [p["file"] for p in r.get("parts") or [] if p.get("file")] + list(r.get("captured") or [])
+    if "captured" not in r:  # single-part captures by older versions are only known by their "<reading> - <date>" name
+        dated = re.compile(re.escape(safe_name(title, 45)) + r" - [0-9]{4}-[0-9]{2}-[0-9]{2}( ?[(]?[0-9]+[)]?)?[.]pdf$")
+        previous += [f for f in r["files"] if dated.match(f.rsplit("/", 1)[-1])]
+    for old in dict.fromkeys(previous):
         if old in r["files"]:
             r["files"].remove(old)
         try:
@@ -294,6 +346,7 @@ def save_capture(root, folder, title, results):
         except OSError:
             pass
     copied = _copy_in(root, folder, title, r, [x["pdf"] for x in results if x.get("pdf")])
+    r["captured"] = list(copied.values())
     parts = []
     for x in results:
         part = {"n": x["n"], "title": x["title"], "sub": x.get("sub") or "", "kind": x["kind"]}
@@ -307,8 +360,7 @@ def save_capture(root, folder, title, results):
                 if (exists(thumb) and file_size(thumb) > 0) or _save_thumb(info, thumb):
                     part["thumb"] = posix_rel(thumb, base(root) / folder)
         parts.append(part)
-    if len(parts) > 1 or any(p["kind"] == "video" for p in parts):
-        r["parts"] = parts
+    r["parts"] = parts if len(parts) > 1 or any(p["kind"] == "video" for p in parts) else []
     save_course(root, folder, data)
     build(root)
     return parts

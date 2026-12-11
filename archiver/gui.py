@@ -578,7 +578,7 @@ class PerusallTab(ttk.Frame):
         ttk.Label(frm, style="Muted.TLabel", wraplength=px(560), justify="left", text=(
             "Perusall readings with several parts are saved part by part: documents as PDFs, and YouTube or Vimeo "
             "videos as links that play in your archive. Keep the capture browser open and don't scroll it while it "
-            "works. Long readings take a minute or two."
+            "works. Each screen waits until it has loaded, so a long reading can take several minutes."
         )).pack(anchor="w", pady=(10, 0))
         row = ttk.Frame(frm)
         row.pack(fill="x", pady=(12, 0))
